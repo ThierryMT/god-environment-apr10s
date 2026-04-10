@@ -33,12 +33,13 @@ MCTS_CONFIG = {
     "mcts_num_rollouts": 1,
 }
 
-# Reward settings
+# Reward settings — terminal win/loss should dominate; shaping is auxiliary for benchmark alignment.
 INVALID_ACTION_PENALTY = 0.10
-PASS_MISSED_CHALLENGE_PENALTY = 0.06
-BID_PLAUSIBILITY_BONUS = 0.04
-BID_PLAUSIBILITY_PENALTY = 0.04
-SHAPING_REWARD_CLIP = 0.50
+PASS_MISSED_CHALLENGE_PENALTY = 0.04
+BID_PLAUSIBILITY_BONUS = 0.025
+BID_PLAUSIBILITY_PENALTY = 0.025
+SHAPING_REWARD_CLIP = 0.35
+SHAPING_WEIGHT = 0.4
 TERMINAL_REWARD_CLIP = 1.00
 
 STRATEGY_TIPS_CLASSIC = """
@@ -384,7 +385,7 @@ def _liars_die_compute_shaping(
             if truth_proxy <= 0.15:
                 decision_shaping -= PASS_MISSED_CHALLENGE_PENALTY * 0.8
             elif truth_proxy >= 0.5:
-                decision_shaping += 0.01
+                decision_shaping += BID_PLAUSIBILITY_BONUS * 0.5  # was 0.01
 
     elif action_kind == "claim" and claim_rank is not None and your_roll is not None:
         c = int(claim_rank)
@@ -496,7 +497,7 @@ def _score_bid_plausibility(state_features: dict, bid: tuple[int, int]) -> float
 
     reward = 0.0
 
-    if truth_probability >= 0.60:
+    if truth_probability >= 0.55:
         reward += BID_PLAUSIBILITY_BONUS
     elif truth_probability >= 0.35:
         reward += BID_PLAUSIBILITY_BONUS * 0.5
@@ -584,7 +585,7 @@ def _score_challenge_decision(
                 1.0 + _clamp((0.10 - current_bid_truth_probability) / 0.10, 0.0, 1.0)
             )
         elif current_bid_truth_probability >= 0.55:
-            reward += 0.01
+            reward += BID_PLAUSIBILITY_BONUS * 0.5  # was 0.01
 
     return reward, {
         "current_bid_z": current_bid_z,
@@ -684,7 +685,7 @@ def _initialize_rollout_state(trainer) -> None:
     rollout_per_stage = int(getattr(trainer.args, "rollouts_per_stage", 1280))
     initial_max_turn = int(getattr(trainer.args, "initial_max_turn", 2))
     final_max_turn = int(os.environ.get("LIARS_DICE_FINAL_MAX_TURN", "20"))
-    initial_hint_prob = float(os.environ.get("LIARS_DICE_INITIAL_HINT_PROB", "0.0"))
+    initial_hint_prob = float(os.environ.get("LIARS_DICE_INITIAL_HINT_PROB", "0.5"))
     final_hint_prob = float(os.environ.get("LIARS_DICE_FINAL_HINT_PROB", "0.0"))
 
     _ROLLOUT_STATE["rank"] = rank
@@ -776,9 +777,17 @@ def _execute_parallel_rollouts(prompts, executor, run_single_prompt, fallback_bu
 
 
 def _log_batch_statistics(list_results: list[dict]) -> None:
+    if not list_results:
+        return
     finished = sum(1 for r in list_results if r["final_score"] != 0)
-    avg_return = sum(r["reward"] for r in list_results) / len(list_results) if list_results else 0.0
-    print(f"[BATCH] Finished: {finished}/{len(list_results)}, AvgReturn: {avg_return:.3f}")
+    wins = sum(1 for r in list_results if r["final_score"] > 0.5)
+    avg_return = sum(r["reward"] for r in list_results) / len(list_results)
+    avg_env = sum(r["final_score"] for r in list_results) / len(list_results)
+    print(
+        f"[BATCH] Finished:{finished}/{len(list_results)} "
+        f"Wins:{wins} WinRate:{wins/max(finished,1):.2f} "
+        f"AvgReturn:{avg_return:.3f} AvgEnvR:{avg_env:.3f}"
+    )
 
 
 def _get_system_prompt(use_hints: bool, ruleset: str = RULESET_CLASSIC) -> str:
@@ -800,11 +809,18 @@ Actions:
 Turns: Players alternate between claiming (after a roll) and responding (Doubt or Accept) until a Doubt resolves the round.
 
 # Output Format
-You must respond with ONLY the action ID (a single number).
-Do NOT include descriptions or explanations.
+Think briefly about the game state, then output your chosen action ID.
+Use this format:
+
+Thought:
+[Your brief reasoning about your private roll, the current claim, and whether to Doubt or Accept/Claim]
+
+Action:
+[ONLY the action ID number]
+
 Examples:
-- For action "12 -> Doubt": respond "12"
-- For action "3 -> Claim 4": respond "3"
+- For action "12 -> Doubt": respond with Action:\n12
+- For action "3 -> Claim 4": respond with Action:\n3
 """
         if use_hints:
             system_prompt += "\n" + STRATEGY_TIPS_LIARS_DIE
@@ -834,11 +850,18 @@ Wild dice: 6s are WILD and count as ANY face value.
 Winning: If you call Liar and previous bid was false, opponent loses. If bid was true or exact, you lose.
 
 # Output Format
-You must respond with ONLY the action ID (a single number). 
-Do NOT include descriptions or explanations. 
+Think briefly about your dice, the current bid, and whether to challenge.
+Use this format:
+
+Thought:
+[Your brief reasoning — what dice you hold, expected counts, whether the bid seems implausible]
+
+Action:
+[ONLY the action ID number]
+
 Examples:
-- For action "59 -> 10-6": respond "59"
-- For action "60 -> Liar": respond "60"
+- For action "59 -> 10-6": respond with Action:\n59
+- For action "60 -> Liar": respond with Action:\n60
 """
     if use_hints:
         system_prompt += "\n" + STRATEGY_TIPS_CLASSIC
@@ -992,27 +1015,28 @@ def _rollout_parallelized_curriculum(
             parsed_bid: tuple[int, int] | None = None
 
             decision_meta: dict = {"current_bid_z": 0.0, "current_bid_truth_probability": 0.0}
-            if ruleset == RULESET_LIARS_DIE:
-                kind, claim_rank = _liars_die_parse_action(action_label)
-                bid_shaping, decision_shaping, decision_meta = _liars_die_compute_shaping(
-                    state_features, kind, claim_rank
-                )
-                accumulated_shaping_reward += bid_shaping + decision_shaping
-                liar_action = kind == "doubt"
-                if claim_rank is not None:
-                    parsed_bid = (1, claim_rank)
-            else:
-                liar_action = _is_liar_label(action_label)
-                parsed_bid = _extract_bid_tuple(action_label)
-                if parsed_bid is not None:
-                    bid_shaping = _score_bid_plausibility(state_features, parsed_bid)
-                    accumulated_shaping_reward += bid_shaping
-                decision_shaping, decision_meta = _score_challenge_decision(
-                    state_features=state_features,
-                    chose_liar=liar_action,
-                    proposed_bid=parsed_bid,
-                )
-                accumulated_shaping_reward += decision_shaping
+            if not parse_failed:
+                if ruleset == RULESET_LIARS_DIE:
+                    kind, claim_rank = _liars_die_parse_action(action_label)
+                    bid_shaping, decision_shaping, decision_meta = _liars_die_compute_shaping(
+                        state_features, kind, claim_rank
+                    )
+                    accumulated_shaping_reward += bid_shaping + decision_shaping
+                    liar_action = kind == "doubt"
+                    if claim_rank is not None:
+                        parsed_bid = (1, claim_rank)
+                else:
+                    liar_action = _is_liar_label(action_label)
+                    parsed_bid = _extract_bid_tuple(action_label)
+                    if parsed_bid is not None:
+                        bid_shaping = _score_bid_plausibility(state_features, parsed_bid)
+                        accumulated_shaping_reward += bid_shaping
+                    decision_shaping, decision_meta = _score_challenge_decision(
+                        state_features=state_features,
+                        chose_liar=liar_action,
+                        proposed_bid=parsed_bid,
+                    )
+                    accumulated_shaping_reward += decision_shaping
 
             current_bid_z = float(decision_meta.get("current_bid_z", 0.0))
             current_bid_truth_probability = float(decision_meta.get("current_bid_truth_probability", 0.0))
@@ -1083,12 +1107,13 @@ def _rollout_parallelized_curriculum(
             final_reward = 0.0
 
         clipped_shaping = _clamp(accumulated_shaping_reward, -SHAPING_REWARD_CLIP, SHAPING_REWARD_CLIP)
-        train_reward = final_reward + clipped_shaping
+        weighted_shaping = SHAPING_WEIGHT * clipped_shaping
+        train_reward = final_reward + weighted_shaping
 
         print(
             f"[ID:{game_id} Done:{int(done)} T:{turn_number:2d} "
             f"Env:{final_reward:+.3f} Shape:{accumulated_shaping_reward:+.3f} "
-            f"ClipShape:{clipped_shaping:+.3f} Inv:{invalid_count}"
+            f"ClipShape:{clipped_shaping:+.3f} WShape:{weighted_shaping:+.3f} Inv:{invalid_count}"
         )
 
         if trace_logger and trace_logger.should_log():
@@ -1105,6 +1130,7 @@ def _rollout_parallelized_curriculum(
                     "final_reward": float(final_reward),
                     "raw_shaping_reward": float(accumulated_shaping_reward),
                     "clipped_shaping_reward": float(clipped_shaping),
+                    "weighted_shaping_reward": float(weighted_shaping),
                     "train_reward": float(train_reward),
                     "invalid_count": invalid_count,
                     "steps": step_records,

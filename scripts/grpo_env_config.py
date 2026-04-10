@@ -94,14 +94,15 @@ GRPO_CONFIG = {
         "mcts_warmup_optimizer_steps": 20,
     },
     "6_9_b": {
-        "lr": 1e-5,
+        # Stronger beta + slightly lower LR to limit reference-policy drift (high eval KL hurt generalization).
+        "lr": 8e-6,
         "distributed": "ddp",
         "gpu_count": 4,
         "batch_size": 1,
         "gradient_accumulation_steps": 16,
         "use_lora": True,
         "vllm_gpu_memory_utilization": 0.35,  # Reduced for Gin Rummy (longer episodes = more KV cache)
-        "beta": 0.01,
+        "beta": 0.03,
         "num_generations": 8,
         "rollouts_per_stage": 1024,  # Increased from 768 for better curriculum
         "rollout_warmup_rollouts": 0,
